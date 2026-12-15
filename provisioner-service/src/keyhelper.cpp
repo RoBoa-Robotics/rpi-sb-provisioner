@@ -14,7 +14,8 @@
 //     and supplies it to the pkcs11-provider via OpenSSL's passphrase callback,
 //     so the PIN never appears on a command line or in a pin-source= file. This
 //     is what connects the stored PIN to provisioning-time signing - the shell
-//     path has no other way to log in to the token.
+//     path has no other way to log in to the token. A PIN unlocked for a
+//     session through the WebUI is read from the kernel keyring instead.
 //
 // Usage:
 //   rpi-sb-keyhelper sign   --key <wrapped-key-file> --in <file-to-sign>
@@ -229,7 +230,7 @@ int cmdSignPkcs11(const std::string& uri, const std::string& inPath) {
     if (!pin.empty()) OPENSSL_cleanse(&pin[0], pin.size());
     if (!pkey) {
         std::fprintf(stderr, "keyhelper: cannot access PKCS#11 key "
-                             "(token present? PIN correct? URI valid?)\n");
+                             "(token present? HSM unlocked or PIN saved? URI valid?)\n");
         return 1;
     }
 
@@ -262,7 +263,7 @@ int cmdPubkeyPkcs11(const std::string& uri) {
     if (!pin.empty()) OPENSSL_cleanse(&pin[0], pin.size());
     if (!pkey) {
         std::fprintf(stderr, "keyhelper: cannot access PKCS#11 key "
-                             "(token present? PIN correct? URI valid?)\n");
+                             "(token present? HSM unlocked or PIN saved? URI valid?)\n");
         return 1;
     }
 

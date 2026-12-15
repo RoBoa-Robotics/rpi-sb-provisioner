@@ -5,6 +5,8 @@ export DH_VERBOSE = 1
 # Enable all hardening options available in Debian
 export DEB_BUILD_MAINT_OPTIONS = hardening=+all
 
+include /usr/share/dpkg/architecture.mk
+
 # Allow network access during the build
 export DEB_BUILD_NETWORK = yes
 
@@ -37,7 +39,7 @@ debian/rpi-sb-provisioner.1:
 # Clean stale FetchContent checkouts from previous builds
 override_dh_auto_clean:
 	dh_auto_clean --sourcedirectory=provisioner-service
-	rm -rf obj-aarch64-linux-gnu
+	rm -rf obj-$(DEB_HOST_GNU_TYPE)
 
 # Configure the CMake project with network fetch enabled
 override_dh_auto_configure:
@@ -60,6 +62,15 @@ override_dh_auto_install:
 	# The static install takes files by type; the bootloader editor's help
 	# was once left out of a package that way.
 	test -s debian/rpi-sb-provisioner/usr/share/rpi-sb-provisioner/static/js/bootloader-help.json
+
+# The firmware crypto service exists only on Raspberry Pi; elsewhere the
+# provisioner is built without it (see provisioner-service/CMakeLists.txt).
+override_dh_gencontrol:
+ifeq ($(DEB_HOST_ARCH),arm64)
+	dh_gencontrol -- -Vrpi:FwCrypto=rpifwcrypto
+else
+	dh_gencontrol -- -Vrpi:FwCrypto=
+endif
 
 # Enable and start the UI service by default
 override_dh_installsystemd:

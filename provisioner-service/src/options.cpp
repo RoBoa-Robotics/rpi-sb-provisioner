@@ -14,6 +14,7 @@
 #include "include/schema_validator.h"
 #include "keywrap.h"
 #include "keyregistry.h"
+#include "pkcs11_common.h"
 #include <openssl/crypto.h>
 #include <systemd/sd-bus.h>
 #include <cstring>
@@ -1857,6 +1858,11 @@ namespace provisioner {
 
             Json::Value jsonResponse;
             jsonResponse["configured"] = utils::isPkcs11PinConfigured();
+            const auto session = pkcs11::sessionInfo();
+            jsonResponse["session_unlocked"] = session.unlocked;
+            jsonResponse["session_expires_at"] = static_cast<Json::Int64>(session.expiresAt);
+            jsonResponse["can_store"] =
+                keywrap::deviceKeyStatus().state == keywrap::DeviceKeyState::Ok;
             // SECURITY: Never return the actual PIN value
 
             auto resp = HttpResponse::newHttpResponse();
@@ -1865,6 +1871,74 @@ namespace provisioner {
             resp->setBody(Json::FastWriter().write(jsonResponse));
             callback(resp);
         });
+
+        // Unlock the HSM for a session: the PIN is kept in the kernel keyring,
+        // never on disk. It is checked against the configured key first, since
+        // a wrong PIN retried on every signature soon locks a smart card.
+        app.registerHandler(OPTIONS_PATH + "/pkcs11-unlock", [](const HttpRequestPtr &req, std::function<void(const HttpResponsePtr &)> &&callback) {
+            AuditLog::logHandlerAccess(req, "/options/pkcs11-unlock");
+            const auto fail = [&](const std::string &message, HttpStatusCode code,
+                                  const std::string &errorCode) {
+                callback(provisioner::utils::createErrorResponse(
+                    req, message, code, "HSM Unlock Failed", errorCode));
+            };
+
+            const auto body = req->getJsonObject();
+            if (!body || !(*body)["pin"].isString() || !(*body)["ttl_seconds"].isUInt()) {
+                fail("A PIN and a session length are required", k400BadRequest, "INVALID_REQUEST");
+                return;
+            }
+            std::string pin = (*body)["pin"].asString();
+            const unsigned ttl = (*body)["ttl_seconds"].asUInt();
+            if (pin.empty() || pin.size() > 256 || ttl > pkcs11::MAX_SESSION_SECONDS) {
+                fail("The PIN or the session length is out of range", k400BadRequest, "INVALID_REQUEST");
+                return;
+            }
+
+            const auto uri = utils::getConfigValue("CUSTOMER_KEY_PKCS11_NAME");
+            if (!uri || uri->empty()) {
+                fail("Choose an HSM key before unlocking it", k400BadRequest, "NO_PKCS11_KEY");
+                return;
+            }
+            const auto key = utils::parsePkcs11Key(*uri, pin);
+            if (!key.success) {
+                OPENSSL_cleanse(&pin[0], pin.size());
+                AuditLog::logFileSystemAccess("UNLOCK_PIN", "kernel keyring", false,
+                                              auth::username(req), key.statusMessage);
+                fail(key.statusMessage.empty() ? "The PIN was not accepted" : key.statusMessage,
+                     k400BadRequest, "PIN_REJECTED");
+                return;
+            }
+
+            const bool unlocked = pkcs11::unlockSession(pin, ttl);
+            OPENSSL_cleanse(&pin[0], pin.size());
+            AuditLog::logFileSystemAccess("UNLOCK_PIN", "kernel keyring", unlocked,
+                                          auth::username(req), "ttl_seconds=" + std::to_string(ttl));
+            if (!unlocked) {
+                fail("The kernel keyring refused the PIN", k500InternalServerError, "KEYRING_ERROR");
+                return;
+            }
+
+            Json::Value json;
+            json["success"] = true;
+            json["session_expires_at"] = static_cast<Json::Int64>(pkcs11::sessionInfo().expiresAt);
+            callback(HttpResponse::newHttpJsonResponse(json));
+        }, {Post});
+
+        app.registerHandler(OPTIONS_PATH + "/pkcs11-lock", [](const HttpRequestPtr &req, std::function<void(const HttpResponsePtr &)> &&callback) {
+            AuditLog::logHandlerAccess(req, "/options/pkcs11-lock");
+            const bool locked = pkcs11::lockSession();
+            AuditLog::logFileSystemAccess("LOCK_PIN", "kernel keyring", locked, auth::username(req));
+            if (!locked) {
+                callback(provisioner::utils::createErrorResponse(
+                    req, "The session PIN could not be discarded", k500InternalServerError,
+                    "HSM Lock Failed", "KEYRING_ERROR"));
+                return;
+            }
+            Json::Value json;
+            json["success"] = true;
+            callback(HttpResponse::newHttpJsonResponse(json));
+        }, {Post});
 
         // Signing material status endpoint (GET) - reports whether the
         // provisioning scripts would find a usable signing key, so the UI can

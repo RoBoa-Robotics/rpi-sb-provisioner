@@ -43,7 +43,7 @@ Two kinds of OS image are supported:
 
 ## The provisioning computer
 
-- A Raspberry Pi 5, or another Raspberry Pi running 64-bit Raspberry Pi OS (Bookworm or newer). The package is built for arm64 only.
+- A Raspberry Pi 5, or another Raspberry Pi running 64-bit Raspberry Pi OS (Bookworm or newer). An amd64 computer running Debian also works, but it has no device key to store secrets with, so it signs only with an HSM unlocked for a session; see [PKCS#11 / HSM Support](hsm-support.md#unlocking-for-a-session).
 - The official Raspberry Pi 27 W USB-C power supply.
 - At least 32 GB of free storage for images and temporary files.
 

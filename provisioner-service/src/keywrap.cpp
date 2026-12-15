@@ -17,7 +17,11 @@
 
 // Raspberry Pi firmware crypto service. rpifwcrypto.h uses the fixed-width
 // integer types without including <cstdint> itself, so it must come after.
+#ifdef RPI_SB_HAVE_FWCRYPTO
 #include <rpifwcrypto.h>
+#else
+#include "rpifwcrypto_absent.h"
+#endif
 
 namespace provisioner {
 namespace keywrap {
@@ -162,6 +166,13 @@ namespace {
 
         if (rpi_fw_crypto_get_num_otp_keys() < 0) {
             status.state = DeviceKeyState::NoService;
+#ifndef RPI_SB_HAVE_FWCRYPTO
+            status.reason = "This station is not a Raspberry Pi, so it has no device "
+                            "key to encrypt secrets at rest with.";
+            status.remedy = "Use an HSM and unlock it for a session; its PIN is then "
+                            "held in memory only.";
+            return status;
+#endif
             std::error_code ec;
             if (!std::filesystem::exists("/dev/vcio_crypto", ec)) {
                 status.reason = "The Raspberry Pi firmware crypto service is not available "

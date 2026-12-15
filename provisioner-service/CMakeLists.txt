@@ -294,9 +294,23 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(systemd REQUIRED libsystemd)
 find_package(OpenSSL REQUIRED)
 
-# Raspberry Pi firmware crypto service library (librpifwcrypto-dev). Used to
-# derive the device-bound key-wrapping key from the on-SoC OTP key.
-find_library(RPIFWCRYPTO_LIBRARY NAMES rpifwcrypto REQUIRED)
+# librpifwcrypto derives the key that wraps secrets at rest from the SoC's OTP
+# key, so it exists only on Raspberry Pi. Without it nothing can be stored at
+# rest and an HSM PIN is only held in memory (see pkcs11_common.h).
+if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+    set(RPI_SB_FWCRYPTO_DEFAULT ON)
+else()
+    set(RPI_SB_FWCRYPTO_DEFAULT OFF)
+endif()
+option(RPI_SB_FWCRYPTO "Wrap secrets at rest with the Raspberry Pi firmware crypto service"
+       ${RPI_SB_FWCRYPTO_DEFAULT})
+if (RPI_SB_FWCRYPTO)
+    find_library(RPIFWCRYPTO_LIBRARY NAMES rpifwcrypto REQUIRED)
+    add_compile_definitions(RPI_SB_HAVE_FWCRYPTO=1)
+else()
+    set(RPIFWCRYPTO_LIBRARY "")
+    message(STATUS "Building without the Raspberry Pi firmware crypto service")
+endif()
 
 # PAM, for operator sign-in to the web UI (libpam0g-dev).
 find_library(PAM_LIBRARY NAMES pam REQUIRED)

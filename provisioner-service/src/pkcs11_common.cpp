@@ -4,19 +4,117 @@
 
 #include <openssl/crypto.h>
 
+#include <linux/keyctl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <cerrno>
+#include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <vector>
 
 namespace provisioner {
     namespace pkcs11 {
 
+        namespace {
+
+            constexpr const char* SESSION_KEY_TYPE = "user";
+            constexpr const char* SESSION_KEY_DESC = "rpi-sb-provisioner:pkcs11-pin";
+
+            // From keyutils.h, which only libkeyutils-dev ships.
+            constexpr unsigned long KEY_POS_ALL = 0x3f000000;
+            constexpr unsigned long KEY_USR_VIEW = 0x00010000;
+
+            // A systemd service gets a private session keyring, from which the
+            // user keyring is not reachable, so its keys are not possessed and
+            // only possessor rights are granted. Linking it in, as pam_keyinit
+            // does, makes them possessed.
+            long findSessionKey() {
+                syscall(SYS_keyctl, KEYCTL_LINK, KEY_SPEC_USER_KEYRING, KEY_SPEC_SESSION_KEYRING);
+                return syscall(SYS_keyctl, KEYCTL_SEARCH, KEY_SPEC_USER_KEYRING,
+                               SESSION_KEY_TYPE, SESSION_KEY_DESC, 0);
+            }
+
+            // The payload is "<expiresAt>\n<pin>".
+            bool readSessionPayload(std::string& out) {
+                const long id = findSessionKey();
+                if (id < 0) return false;
+                const long size = syscall(SYS_keyctl, KEYCTL_READ, id, nullptr, 0);
+                if (size <= 0) return false;
+                std::vector<char> buf(static_cast<size_t>(size));
+                const long got = syscall(SYS_keyctl, KEYCTL_READ, id, buf.data(), buf.size());
+                const bool ok = got > 0 && got <= size;
+                if (ok) out.assign(buf.data(), static_cast<size_t>(got));
+                OPENSSL_cleanse(buf.data(), buf.size());
+                return ok;
+            }
+
+            std::string readSessionPin() {
+                std::string payload;
+                if (!readSessionPayload(payload)) return {};
+                const auto nl = payload.find('\n');
+                std::string pin = nl == std::string::npos ? std::string() : payload.substr(nl + 1);
+                OPENSSL_cleanse(&payload[0], payload.size());
+                return pin;
+            }
+
+        } // namespace
+
+        bool unlockSession(const std::string& pin, unsigned ttlSeconds) {
+            if (pin.empty() || ttlSeconds > MAX_SESSION_SECONDS) return false;
+            lockSession();
+
+            const long long expiresAt =
+                ttlSeconds ? static_cast<long long>(std::time(nullptr)) + ttlSeconds : 0;
+            std::string payload = std::to_string(expiresAt) + "\n" + pin;
+            const long id = syscall(SYS_add_key, SESSION_KEY_TYPE, SESSION_KEY_DESC,
+                                    payload.data(), payload.size(), KEY_SPEC_USER_KEYRING);
+            OPENSSL_cleanse(&payload[0], payload.size());
+            if (id < 0) return false;
+
+            if (syscall(SYS_keyctl, KEYCTL_SETPERM, id, KEY_POS_ALL | KEY_USR_VIEW) != 0
+                || (ttlSeconds && syscall(SYS_keyctl, KEYCTL_SET_TIMEOUT, id, ttlSeconds) != 0)) {
+                syscall(SYS_keyctl, KEYCTL_INVALIDATE, id);
+                return false;
+            }
+            return true;
+        }
+
+        bool lockSession() {
+            // Bounded, in case a key the kernel has not yet collected is found
+            // again after being invalidated.
+            for (int i = 0; i < 4; ++i) {
+                const long id = findSessionKey();
+                if (id < 0) return errno == ENOKEY || errno == EKEYEXPIRED
+                                   || errno == EKEYREVOKED;
+                if (syscall(SYS_keyctl, KEYCTL_INVALIDATE, id) != 0) return false;
+            }
+            return false;
+        }
+
+        SessionInfo sessionInfo() {
+            SessionInfo info;
+            std::string payload;
+            if (!readSessionPayload(payload)) return info;
+            info.unlocked = true;
+            info.expiresAt = std::atoll(payload.c_str());
+            OPENSSL_cleanse(&payload[0], payload.size());
+            return info;
+        }
+
         std::string readStoredPin(PinStatus* status) {
             auto set = [status](PinStatus s) { if (status) *status = s; };
 
+            if (std::string pin = readSessionPin(); !pin.empty()) {
+                set(PinStatus::Session);
+                return pin;
+            }
             if (!std::filesystem::exists(PIN_FILE)) {
                 set(PinStatus::NotConfigured);
                 return {};

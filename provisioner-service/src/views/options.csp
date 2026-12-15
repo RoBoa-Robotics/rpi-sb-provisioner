@@ -598,6 +598,19 @@
             background: #c82333;
         }
 
+        .pin-session-row {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 10px;
+            align-items: center;
+            margin-top: 12px;
+        }
+
+        .pin-session-row .pin-save-btn,
+        .pin-session-row .pin-remove-btn {
+            margin-top: 0;
+        }
+
         /* PKCS#11 provider readiness + key discovery */
         .pkcs11-provider-status {
             font-size: 0.85rem;
@@ -1588,11 +1601,23 @@
                             </div>
                             <button type="button" class="pin-save-btn" id="pin-save-btn" onclick="savePkcs11Pin()">Validate &amp; Save PIN</button>
                             <button type="button" class="pin-remove-btn" id="pin-remove-btn" onclick="removePkcs11Pin()" style="display: none;">Remove PIN</button>
+                            <div class="pin-session-row">
+                                <label for="pin-session-ttl">Unlock for</label>
+                                <select id="pin-session-ttl">
+                                    <option value="3600">1 hour</option>
+                                    <option value="14400">4 hours</option>
+                                    <option value="28800" selected>8 hours</option>
+                                    <option value="86400">24 hours</option>
+                                    <option value="0">until this station restarts</option>
+                                </select>
+                                <button type="button" class="pin-save-btn" id="pin-unlock-btn" onclick="unlockPkcs11Session()">Unlock for session</button>
+                                <button type="button" class="pin-remove-btn" id="pin-lock-btn" onclick="lockPkcs11Session()" style="display: none;">Lock</button>
+                            </div>
                         </div>
 
                         <div class="inline-warning">
                             <span class="inline-warning-icon">&#9888;</span>
-                            <span>The HSM PIN is stored encrypted at rest on this server, bound to this device's hardware key. Never share it or enter it on untrusted systems.</span>
+                            <span>A saved HSM PIN is stored encrypted, bound to this Raspberry Pi's hardware key. A PIN unlocked for a session is held in memory only, until the session ends or the station restarts. Never share it or enter it on untrusted systems.</span>
                         </div>
 
                         <div class="inline-help">
@@ -2749,6 +2774,8 @@
         async function checkPkcs11PinStatus() {
             const statusDiv = document.getElementById('pin-status');
             const removeBtn = document.getElementById('pin-remove-btn');
+            const saveBtn = document.getElementById('pin-save-btn');
+            const lockBtn = document.getElementById('pin-lock-btn');
             
             if (!statusDiv) return;
             
@@ -2758,13 +2785,20 @@
                 if (response.ok) {
                     const result = await response.json();
                     
-                    if (result.configured) {
-                        statusDiv.innerHTML = '<span class="pin-status-configured">PIN is configured</span>';
-                        if (removeBtn) removeBtn.style.display = 'inline-block';
-                    } else {
-                        statusDiv.innerHTML = '<span class="pin-status-not-configured">No PIN configured</span>';
-                        if (removeBtn) removeBtn.style.display = 'none';
+                    let html = result.configured
+                        ? '<span class="pin-status-configured">PIN is configured</span>'
+                        : '<span class="pin-status-not-configured">No PIN configured</span>';
+                    if (result.session_unlocked) {
+                        const until = result.session_expires_at
+                            ? 'until ' + new Date(result.session_expires_at * 1000).toLocaleString()
+                            : 'until this station restarts';
+                        html += ' <span class="pin-status-configured">HSM unlocked ' + until + '</span>';
                     }
+                    statusDiv.innerHTML = html;
+                    if (removeBtn) removeBtn.style.display = result.configured ? 'inline-block' : 'none';
+                    if (lockBtn) lockBtn.style.display = result.session_unlocked ? 'inline-block' : 'none';
+                    // Without a device key the server refuses to save a PIN.
+                    if (saveBtn) saveBtn.style.display = result.can_store || result.configured ? '' : 'none';
                 } else {
                     statusDiv.innerHTML = '<span class="pin-status-error">Failed to check PIN status</span>';
                 }
@@ -2862,6 +2896,61 @@
             }
         }
         
+        // The server checks the PIN against the configured key before keeping it.
+        async function unlockPkcs11Session() {
+            const pinInput = document.getElementById('pkcs11-pin');
+            const feedbackDiv = document.getElementById('feedback-pkcs11-pin');
+            const unlockBtn = document.getElementById('pin-unlock-btn');
+            const say = function (cls, text) {
+                if (feedbackDiv) { feedbackDiv.className = 'field-feedback' + cls; feedbackDiv.textContent = text; }
+            };
+
+            if (!pinInput.value) { say(' error', 'Please enter a PIN'); return; }
+            unlockBtn.disabled = true;
+            say('', 'Checking PIN with HSM\u2026');
+            try {
+                const response = await fetch('/options/pkcs11-unlock', addCsrfHeader({
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        pin: pinInput.value,
+                        ttl_seconds: parseInt(document.getElementById('pin-session-ttl').value, 10)
+                    })
+                }));
+                if (response.ok) {
+                    pinInput.value = '';
+                    say(' success', 'HSM unlocked');
+                    showSuccess('HSM unlocked for this session');
+                    await checkPkcs11PinStatus();
+                } else {
+                    const errorData = await response.json().catch(() => ({}));
+                    say(' error', apiErrorMessage(errorData, 'Failed to unlock the HSM'));
+                }
+            } catch (error) {
+                console.error('HSM unlock error:', error);
+                say(' error', 'Network error');
+            } finally {
+                unlockBtn.disabled = false;
+            }
+        }
+
+        async function lockPkcs11Session() {
+            const feedbackDiv = document.getElementById('feedback-pkcs11-pin');
+            try {
+                const response = await fetch('/options/pkcs11-lock', addCsrfHeader({ method: 'POST' }));
+                if (response.ok) {
+                    showSuccess('HSM locked');
+                } else if (feedbackDiv) {
+                    const errorData = await response.json().catch(() => ({}));
+                    feedbackDiv.className = 'field-feedback error';
+                    feedbackDiv.textContent = apiErrorMessage(errorData, 'Failed to lock the HSM');
+                }
+            } catch (error) {
+                console.error('HSM lock error:', error);
+            }
+            await checkPkcs11PinStatus();
+        }
+
         // Remove the saved PIN
         async function removePkcs11Pin() {
             const feedbackDiv = document.getElementById('feedback-pkcs11-pin');

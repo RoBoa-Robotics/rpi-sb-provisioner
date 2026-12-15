@@ -32,13 +32,32 @@ namespace provisioner {
             ReadError,       // file present but could not be opened
             UnwrapFailed,    // wrapped but unwrap failed (wrong device / corrupt)
             LegacyPlaintext, // present but not wrapped; returned as-is
+            Session,         // held in memory by unlockSession()
         };
 
         // Read and unwrap the stored PIN. Returns the PIN (empty on any failure
         // or when none is configured); *status, if given, distinguishes the
-        // cases. The returned string holds plaintext PIN material - the caller
-        // should OPENSSL_cleanse it after use.
+        // cases. A session unlock takes precedence over the PIN file. The
+        // returned string holds plaintext PIN material - the caller should
+        // OPENSSL_cleanse it after use.
         std::string readStoredPin(PinStatus* status = nullptr);
+
+        // Longest session unlockSession() accepts, in seconds.
+        constexpr unsigned MAX_SESSION_SECONDS = 7 * 24 * 3600;
+
+        // Hold the PIN in root's kernel user keyring instead of on disk, where
+        // the web UI and rpi-sb-keyhelper both find it. The kernel discards it
+        // after ttlSeconds (0: at reboot). Replaces any earlier session.
+        bool unlockSession(const std::string& pin, unsigned ttlSeconds);
+
+        // Discard the session PIN. True if none is left.
+        bool lockSession();
+
+        struct SessionInfo {
+            bool unlocked = false;
+            long long expiresAt = 0; // Unix time; 0 while unlocked means at reboot
+        };
+        SessionInfo sessionInfo();
 
         // pem_password_cb that copies a PIN held in *u into OpenSSL's buffer.
         // Wrap it in a UI_METHOD via UI_UTIL_wrap_read_pem_callback so

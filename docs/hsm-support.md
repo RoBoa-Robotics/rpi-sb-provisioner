@@ -73,6 +73,7 @@ illustrative, not a certification:
 
 - **SoftHSM2** — software token, ideal for testing (see the [smoke test](#validating-a-setup-softhsm2-smoke-test)).
 - **YubiKey / Nitrokey** (PIV applet) — note the PIV slot must hold an RSA-2048 key.
+  See [YubiKey](#yubikey) for the settings that matter.
 - **YubiHSM 2** — confirmed with firmware 2.41 and `yubihsm_pkcs11` 2.80,
   including secure boot and the OTP key burn. Yubico's module takes the
   authentication key's four-digit hexadecimal ID and its password together as
@@ -221,6 +222,60 @@ the provider uses whatever the URI or token provides.
 > root can re-derive the wrapping key or read the PIN out of process memory. The
 > PKCS#11 module, its HSM, and any PIN should be treated as key material and
 > protected according to your threat model.
+
+### Unlocking for a session
+
+Instead of saving the PIN, enter it and press **Unlock for session**, choosing
+how long the unlock lasts (up to 24 hours, or until the station restarts). The
+PIN is never written to disk: it is held in the kernel keyring of root, where
+provisioning reads it, and the kernel discards it when the time runs out.
+**Lock** discards it at once. The status line shows until when the HSM is
+unlocked.
+
+The PIN is first checked against the key in `CUSTOMER_KEY_PKCS11_NAME`, so a
+key must be chosen before unlocking. This matters for smart cards: a wrong PIN
+would otherwise be retried on every signature and soon block the card.
+
+This is the only way to use a PIN on a station that is not a Raspberry Pi,
+which has no device key to wrap a saved PIN with. While the HSM is locked,
+provisioning stops with *Cannot access PKCS#11 key*.
+
+---
+
+## YubiKey
+
+A YubiKey 4 or 5 holds an RSA-2048 key in its PIV applet and is reached
+through `pcscd` with either OpenSC (`opensc`, registered with p11-kit on
+install) or Yubico's `ykcs11`.
+
+- **Keep a backup of the key.** The hash of the signing key is burned into the
+  OTP of every device you provision. A key generated on the YubiKey cannot be
+  exported, so losing the YubiKey means those devices can never be signed for
+  again. Generate the key offline, import it with `ykman piv keys import`, and
+  keep the original, or a second YubiKey, somewhere safe.
+- **Touch policy** `always` makes every signature wait for a touch, which proves
+  someone is at the station. Provisioning one device takes several signatures,
+  and a YubiKey gives up after about 15 seconds without a touch.
+- **Use slot 9a.** Slot 9c defaults to PIN policy `always`, which asks for the
+  PIN on every signature. The provisioner supplies it again each time, but PIN
+  policy `once` in 9a suits [Unlocking for a session](#unlocking-for-a-session).
+- **GnuPG's `scdaemon`** can hold the YubiKey exclusively, so that `pcscd` cannot
+  reach it. Stop it, or set `disable-ccid` in `~/.gnupg/scdaemon.conf`.
+
+For example, to import a key into slot 9a:
+
+```sh
+openssl pkey -in signing-key.pem -pubout -out signing-pub.pem
+ykman piv keys import --pin-policy ONCE --touch-policy ALWAYS 9a signing-key.pem
+ykman piv certificates generate --subject "CN=rpi-sb-provisioner" 9a signing-pub.pem
+```
+
+The certificate is needed because OpenSC and `ykcs11` only list a PIV key that
+has one. OpenSC labels the slot 9a key `PIV AUTH key`, so the key URI is:
+
+```
+CUSTOMER_KEY_PKCS11_NAME='pkcs11:object=PIV%20AUTH%20key;type=private'
+```
 
 ---
 
