@@ -2,8 +2,10 @@
 
 export DH_VERBOSE = 1
 
-# Enable all hardening options available in Debian
-export DEB_BUILD_MAINT_OPTIONS = hardening=+all
+# Enable all hardening options available in Debian. No link-time
+# optimisation, which Ubuntu turns on by default and Debian does not: with
+# GCC 15 (Ubuntu 26.04) the bundled zstd then fails to link.
+export DEB_BUILD_MAINT_OPTIONS = hardening=+all optimize=-lto
 
 include /usr/share/dpkg/architecture.mk
 
