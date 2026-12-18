@@ -1171,9 +1171,57 @@ else # !ALLOW_SIGNED_BOOT
 fi
 record_state "${TARGET_DEVICE_SERIAL}" "bootstrap-firmware-updated" "${TARGET_USB_PATH}"
 
+# Send the device on the board's USB port one standard request, GET_DESCRIPTOR,
+# which any device answers at any time. A device that has left the bus fails
+# it, and that failure is what makes a hypervisor drop it: QEMU keeps handing
+# the guest a device that rebooted and came back on the same port within its
+# two-second scan, until something talks to it.
+poke_usb_device() {
+    _pud_sys="/sys/bus/usb/devices/${TARGET_USB_PATH}"
+    [ -r "${_pud_sys}/busnum" ] && [ -r "${_pud_sys}/devnum" ] || return 0
+    _pud_node=$(printf '/dev/bus/usb/%03d/%03d' \
+        "$(cat "${_pud_sys}/busnum" 2>/dev/null)" "$(cat "${_pud_sys}/devnum" 2>/dev/null)" 2>/dev/null) || return 0
+    python3 - "${_pud_node}" 2>/dev/null <<'POKE' || true
+import ctypes, fcntl, struct, sys
+answer = ctypes.create_string_buffer(18)
+# struct usbdevfs_ctrltransfer: device to host, GET_DESCRIPTOR, DEVICE, 500 ms
+request = struct.pack('BBHHHIP', 0x80, 6, 0x0100, 0, len(answer), 500, ctypes.addressof(answer))
+with open(sys.argv[1], 'rb+', buffering=0) as node:
+    fcntl.ioctl(node, 0xC0000000 | len(request) << 16 | ord('U') << 8, request)  # USBDEVFS_CONTROL
+POKE
+}
+
+# Wait until the board is back in its boot ROM on its USB port.
+#
+# After an EEPROM update the board reboots. An rpiboot that finds the
+# second-stage device of that update still on the port attaches to it, has
+# nothing to serve and reports success; the board then sits in its boot ROM
+# waiting for a bootcode nobody sends, and the run ends as
+# fastboot-not-reached. On a port passed through a virtual machine the old
+# device stays until it is talked to (see poke_usb_device), so waiting alone
+# does not end it.
+#
+# rpiboot tells the stages apart by the index of the serial number string
+# (byte 16 of the device descriptor): 0 or 3 is the boot ROM.
+await_boot_rom() {
+    [ -n "${TARGET_USB_PATH}" ] || return 0
+    _abr_descriptors="/sys/bus/usb/devices/${TARGET_USB_PATH}/descriptors"
+    _abr_tries=0
+    while [ "${_abr_tries}" -lt 150 ]; do
+        case "$(xxd -s 16 -l 1 -p "${_abr_descriptors}" 2>/dev/null)" in
+            00|03) return 0 ;;
+            ??) [ $((_abr_tries % 5)) -ne 0 ] || poke_usb_device ;;
+        esac
+        _abr_tries=$((_abr_tries + 1))
+        sleep 0.1 2>/dev/null || sleep 1
+    done
+    log "The board did not return to its boot ROM on USB port ${TARGET_USB_PATH} within 15 seconds; trying rpiboot anyway"
+}
+
 announce_start "fastboot initialisation"
 record_state "${TARGET_DEVICE_SERIAL}" "bootstrap-fastboot-initialisation-started" "${TARGET_USB_PATH}"
 
+await_boot_rom
 FASTBOOT_PASS_STARTED=$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)
 timeout_fatal_secs 60 rpiboot -v -j "${METADATA_DIR}" -d "${FASTBOOT_STAGING_DIR}" -p "${TARGET_USB_PATH}"
 extract_board_type
